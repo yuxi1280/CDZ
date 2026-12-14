@@ -69,19 +69,31 @@ static void ChargeProto_HandleRobot(uint8_t u8Data)
 
 static void ChargeProto_HandleEvse(uint8_t u8Data)
 {
+    uint8_t u8Acked = 1U;
+
     if (u8Data == CHARGE_PROTO_DATA_ON) {
         s_u8EvseState = 1U;
         if (s_pstcOps->pfnEvseSwitch != NULL) {
-            s_pstcOps->pfnEvseSwitch(1U);
+            u8Acked = s_pstcOps->pfnEvseSwitch(1U);
         }
     } else if (u8Data == CHARGE_PROTO_DATA_OFF) {
         s_u8EvseState = 0U;
         if (s_pstcOps->pfnEvseSwitch != NULL) {
-            s_pstcOps->pfnEvseSwitch(0U);
+            u8Acked = s_pstcOps->pfnEvseSwitch(0U);
         }
     } else if (u8Data != CHARGE_PROTO_DATA_QUERY) {
         return;     /* 未定义的 DATA：忽略 */
     }
+
+    if (u8Acked == 0U) {
+        /* 1s 内没收到从机回帧：只回一个 0xFF */
+        uint8_t u8Fail = 0xFFU;
+        if (s_pstcOps->pfnTx != NULL) {
+            s_pstcOps->pfnTx(&u8Fail, 1U);
+        }
+        return;
+    }
+
     ChargeProto_SendFrame(CHARGE_PROTO_RPL_EVSE, s_u8EvseState);
 }
 

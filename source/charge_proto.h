@@ -41,7 +41,9 @@ extern "C" {
 /* 硬件操作回调，由 main.c 实现 */
 typedef struct {
     void (*pfnRobotSwitch)(uint8_t u8On);   /* 机器人充电开关：0 关，1 开 */
-    void (*pfnEvseSwitch)(uint8_t u8On);    /* 充电桩充电开关：0 关，1 开 */
+    /* 充电桩充电开关：0 关，1 开。
+     * 返回 1 = 1s 内收到从机红外回帧；返回 0 = 超时没收到。 */
+    uint8_t (*pfnEvseSwitch)(uint8_t u8On);
     void (*pfnTx)(const uint8_t *pu8Data, uint16_t u16Len);
 } charge_proto_ops_t;
 

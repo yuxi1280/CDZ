@@ -23,6 +23,7 @@
  ******************************************************************************/
 #include "main.h"
 #include "charge_proto.h"
+#include "ir_nec.h"
 
 /*******************************************************************************
  * Local type definitions ('typedef')
@@ -34,6 +35,12 @@
 #define APP_UART_BAUDRATE           (115200UL)
 #define APP_RX_BUF_SIZE              (64U)
 #define APP_UART_TX_TIMEOUT          (0xFFFFFFFFUL)
+/* 充电桩开关后等待从机红外回帧的超时（毫秒） */
+#define APP_IR_ACK_TIMEOUT_MS       (1000UL)
+/* 调试用：EVSE 开关超时后，在协议层的 FF 之前附加诊断字节。
+ * 0 = 关闭（失败只回 FF）；1 = 输出 6 个诊断字节（引导码宽度/位数/边沿数/
+ * 原始地址/命令/反码校验结果），仅用于排查回帧问题。 */
+#define APP_IR_DEBUG_EDGES             (0U)
 
 /*******************************************************************************
  * Global variable definitions (declared in header file with 'extern')
@@ -51,7 +58,7 @@ static void App_RelayInitClose(void);
 static void App_RelayPulse(uint16_t u16Pin);
 static void App_IrSendNec(uint8_t u8Command, uint8_t u8CommandInverse);
 static void App_RobotChargeSet(uint8_t u8On);
-static void App_EvseChargeSet(uint8_t u8On);
+static uint8_t App_EvseChargeSet(uint8_t u8On);
 static void App_UartTxBuf(const uint8_t *pu8Data, uint16_t u16Len);
 static void App_UartProcess(void);
 /*******************************************************************************
@@ -185,6 +192,8 @@ int32_t main(void)
     App_USARTxCfg();
     App_IrqCfg();
     App_DwtCfg();
+    /* PB8 红外接收（TMRA_4 通道 3 捕获，INT084） */
+    IrNec_RxInit();
     /* Register write protected for some required peripherals. */
     LL_PERIPH_WP(LL_PERIPH_ALL);
     /* 上电先把磁保继电器全部置为关闭。 */
@@ -339,14 +348,79 @@ static void App_RobotChargeSet(uint8_t u8On)
     }
 }
 
-/* 充电桩充电：开 = 红外 00 FF 45 BA（EVSE OP），关 = 红外 00 FF 46 B9（EVSE CLO）。 */
-static void App_EvseChargeSet(uint8_t u8On)
+/* 充电桩充电：开 = 红外 00 FF 45 BA（EVSE OP），关 = 红外 00 FF 46 B9（EVSE CLO）。
+ * 发完等从机回帧（1s）：收到返回 1；超时返回 0。 */
+static uint8_t App_EvseChargeSet(uint8_t u8On)
 {
-    if (u8On != 0U) {
-        App_IrSendNec(0x45U, 0xBAU);
-    } else {
-        App_IrSendNec(0x46U, 0xB9U);
+    ir_nec_frame_t stcFrame;
+    uint8_t u8Command = (u8On != 0U) ? 0x45U : 0x46U;
+    uint8_t u8CommandInv = (u8On != 0U) ? 0xBAU : 0xB9U;
+    uint32_t u32Start;
+    uint32_t u32Limit;
+    uint32_t u32TxEnd;
+#if (APP_IR_DEBUG_EDGES == 1U)
+    uint32_t u32EdgeStart;
+#endif
+
+    if (m_u8DwtAvailable == 0U) {
+        /* 没有 DWT 就无法测时等待回帧，退化为直接发送。 */
+        App_IrSendNec(u8Command, u8CommandInv);
+        return 1U;
     }
+
+    IrNec_RxFlush();
+    App_IrSendNec(u8Command, u8CommandInv);
+    u32TxEnd = DWT->CYCCNT;
+    /* 发射期间接收头可能自拾取自己的载波，解码器会停在半帧状态；
+     * 若不复位，从机回帧的引导码下降沿会被当成半帧里的一个普通边沿，
+     * 回帧就永远解不出来。发射结束后强制回到 IDLE。 */
+    IrNec_RxFlush();
+#if (APP_IR_DEBUG_EDGES == 1U)
+    u32EdgeStart = IrNec_GetEdgeCount();
+#endif
+    u32Start = u32TxEnd;
+    u32Limit = (SystemCoreClock / 1000UL) * APP_IR_ACK_TIMEOUT_MS;
+
+    while ((DWT->CYCCNT - u32Start) < u32Limit) {
+        if (IrNec_GetFrame(&stcFrame) != 0U) {
+            /* 只认发射结束之后才解完的帧：本机发射时接收头可能自拾取，
+             * 那种帧在发射结束前就解完了，不能算从机回帧。 */
+            if ((int32_t)(stcFrame.u32Cycles - u32TxEnd) > 0) {
+                /* 兼容两种回帧字节序：
+                 *   标准 NEC：addr=0x00, cmd=下发命令
+                 *   旧从机固件（16 位字段低字节先发）：addr=0xFF, cmd=~下发命令 */
+                if (((stcFrame.addr == 0x00U) && (stcFrame.cmd == u8Command)) ||
+                    ((stcFrame.addr == 0xFFU) && (stcFrame.cmd == (uint8_t)(~u8Command)))) {
+                    return 1U;
+                }
+            }
+        }
+    }
+
+#if (APP_IR_DEBUG_EDGES == 1U)
+    {
+        uint32_t u32Edges = IrNec_GetEdgeCount() - u32EdgeStart;
+        uint16_t u16MarkUs;
+        uint16_t u16SpaceUs;
+        uint8_t u8Bits;
+        uint8_t u8LastAddr;
+        uint8_t u8LastCmd;
+        uint8_t u8LastOk;
+        uint8_t au8Dbg[7];
+
+        IrNec_GetDebug(&u16MarkUs, &u16SpaceUs, &u8Bits,
+                       &u8LastAddr, &u8LastCmd, &u8LastOk);
+        au8Dbg[0] = (uint8_t)((u16MarkUs + 500U) / 1000U);
+        au8Dbg[1] = (uint8_t)((u16SpaceUs + 500U) / 1000U);
+        au8Dbg[2] = u8Bits;
+        au8Dbg[3] = (u32Edges > 0xFFU) ? 0xFFU : (uint8_t)u32Edges;
+        au8Dbg[4] = u8LastAddr;
+        au8Dbg[5] = u8LastCmd;
+        au8Dbg[6] = u8LastOk;
+        App_UartTxBuf(au8Dbg, 7U);
+    }
+#endif
+    return 0U;
 }
 
 static void App_UartTxBuf(const uint8_t *pu8Data, uint16_t u16Len)
