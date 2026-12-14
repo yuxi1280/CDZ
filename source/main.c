@@ -60,6 +60,7 @@ static void App_IrSendNec(uint8_t u8Command, uint8_t u8CommandInverse);
 static void App_RobotChargeSet(uint8_t u8On);
 static uint8_t App_EvseChargeSet(uint8_t u8On);
 static void App_UartTxBuf(const uint8_t *pu8Data, uint16_t u16Len);
+static void App_SwdtFeed(void);
 static void App_UartProcess(void);
 /*******************************************************************************
  * Local variable definitions ('static')
@@ -182,6 +183,8 @@ int32_t main(void)
 {
     /* Register write unprotected for some required peripherals. */
     LL_PERIPH_WE(LL_PERIPH_ALL);
+    /* 调试器停住内核时暂停 SWDT 计数，避免下载/调试期间被看门狗复位 */
+    SET_REG32_BIT(CM_DBGC->MCUSTPCTL, DBGC_MCUSTPCTL_SWDTSTP);
     //Clock Config
     App_ClkCfg();
     /* 切到 PLL 后刷新 SystemCoreClock，保证 DWT 微秒级 NEC 时序准确。 */
@@ -201,6 +204,8 @@ int32_t main(void)
     /* 串口协议：39 93 CMD DATA ~CMD ~DATA（见 charge_proto.h）。 */
     ChargeProto_Init(&m_stcChargeOps);
     for (;;) {
+        /* 喂狗：主循环持续刷新 SWDT（超时约 2~6.5s 触发复位） */
+        App_SwdtFeed();
         App_UartProcess();
     }
 }
@@ -428,6 +433,13 @@ static void App_UartTxBuf(const uint8_t *pu8Data, uint16_t u16Len)
     (void)USART_UART_Trans(CM_USART1, pu8Data, u16Len, APP_UART_TX_TIMEOUT);
 }
 
+/* 喂 SWDT：按手册要求先写 0x0123 再写 0x3210（不需要 swdt 驱动文件）。 */
+static void App_SwdtFeed(void)
+{
+    CM_SWDT->RR = 0x0123UL;
+    CM_SWDT->RR = 0x3210UL;
+}
+
 /* 把接收中断缓冲的字节全部喂给协议解析器。
  * 解析器执行动作时可能阻塞（继电器约 200ms、红外约 68ms），
  * 期间新到的字节由接收中断继续缓存。 */
@@ -440,6 +452,8 @@ static void App_UartProcess(void)
         u8Data = m_au8RxBuf[m_u8RxTail];
         m_u8RxTail = (uint8_t)((m_u8RxTail + 1U) % APP_RX_BUF_SIZE);
         __enable_irq();
+        /* 连续排队的命令可能累计阻塞超过看门狗周期，逐条喂狗 */
+        App_SwdtFeed();
         ChargeProto_Feed(u8Data);
     }
 }

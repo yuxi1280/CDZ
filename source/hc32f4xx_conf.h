@@ -93,7 +93,7 @@ extern "C"
 #define LL_SMC_ENABLE                               (DDL_OFF)
 #define LL_SPI_ENABLE                               (DDL_OFF)
 #define LL_SRAM_ENABLE                              (DDL_ON)
-#define LL_SWDT_ENABLE                              (DDL_OFF)
+#define LL_SWDT_ENABLE                              (DDL_ON)
 #define LL_TMR0_ENABLE                              (DDL_OFF)
 #define LL_TMR2_ENABLE                              (DDL_OFF)
 #define LL_TMR4_ENABLE                              (DDL_OFF)
@@ -104,6 +104,19 @@ extern "C"
 #define LL_USB_ENABLE                               (DDL_OFF)
 #define LL_VREF_ENABLE                              (DDL_OFF)
 #define LL_WDT_ENABLE                               (DDL_OFF)
+
+/**
+ * @brief ICG0 预装载配置：SWDT 复位后自动启动，超时后触发芯片复位。
+ *   bit0     SWDTAUTS = 0   复位后自动启动
+ *   bit1     SWDTITS  = 1   超时触发复位（不是中断）
+ *   bit2-3   SWDTPERI = 1   4096 个计数周期
+ *   bit4-7   SWDTCKS  = 4   SWDTLRC/16
+ *   bit8-11  SWDTWDPT = 0xF 刷新窗口 0%~100%
+ *   bit12    SWDTSLPOFF = 1 休眠模式停止计数
+ *   bit16-31 其余位保持默认（WDT 关闭等）
+ * 超时约 2~6.5 秒（取决于 SWDTLRC 实际频率），喂狗见 SWDT_FeedDog()。
+ */
+#define ICG_REG_CFG0_CONST                          (0xFFDF1F46UL)
 
 /**
  * @brief The following is a list of currently supported BSP boards.
